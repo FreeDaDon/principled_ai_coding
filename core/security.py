@@ -25,7 +25,7 @@ _INJECTION_RE = re.compile(
 
 SAFE_ENV_KEYS = {
     "ANTHROPIC_API_KEY", "CLAUDE_CODE_PATH", "HOME", "USER", "PATH", "SHELL", "TERM", "LANG", "LC_ALL",
-    "PYTHONUNBUFFERED", "PAC_PROJECT_ROOT", "PAC_RUNNER", "PAC_EXAMPLE_SRC", "UV_CACHE_DIR",
+    "PYTHONUNBUFFERED", "PAC_PROJECT_ROOT", "PAC_RUNNER", "UV_CACHE_DIR",
 }
 
 
@@ -63,10 +63,16 @@ def exec_subprocess_env(home: str) -> dict[str, str]:
     return env
 
 
+def visible_text(text: str) -> str:
+    """NFKC-normalized text without control/format/bidi characters (newline and tab kept): what a reader sees, so
+    what a pattern must match. Fullwidth letters fold to ASCII and a word split by a soft hyphen is joined again."""
+    text = unicodedata.normalize("NFKC", text or "")
+    return "".join(ch for ch in text if ch in "\n\t" or not unicodedata.category(ch).startswith("C"))
+
+
 def sanitize_untrusted(text: str, max_chars: int = MAX_UNTRUSTED_CHARS) -> str:
     """NFKC-normalize, drop control/format/bidi characters (keep newline and tab), cap length."""
-    text = unicodedata.normalize("NFKC", text or "")
-    out = "".join(ch for ch in text if ch in "\n\t" or not unicodedata.category(ch).startswith("C"))
+    out = visible_text(text)
     if len(out) > max_chars:
         out = out[:max_chars] + "\n[...truncated...]"
     return out
@@ -77,9 +83,9 @@ def injection_signals(text: str) -> list[str]:
     return sorted({m.group(0).lower() for m in _INJECTION_RE.finditer(text or "")})
 
 
-def fence_untrusted(text: str, label: str = "input") -> str:
-    """Wrap untrusted content (logs, command output, payloads) in an explicit data boundary."""
-    safe = sanitize_untrusted(text).replace("</untrusted", "&lt;/untrusted")
+def fence_untrusted(text: str, label: str = "input", max_chars: int = MAX_UNTRUSTED_CHARS) -> str:
+    """Wrap untrusted content (logs, command output, payloads, agent-written files) in an explicit data boundary."""
+    safe = sanitize_untrusted(text, max_chars).replace("</untrusted", "&lt;/untrusted")
     signals = injection_signals(text)
     warning = f"\nWARNING: possible prompt-injection markers: {signals}.\n" if signals else ""
     return (
@@ -92,8 +98,6 @@ def fence_untrusted(text: str, label: str = "input") -> str:
 # ----------------------------------------------------------------------------- report text (domain packs)
 # Text taken from analyzed files is attacker-controlled. Before it reaches a finding or a report it is
 # normalized and stripped of control/bidi/zero-width characters, redacted for known secret formats, and capped.
-BIDI_CHARS = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
-ZERO_WIDTH_CHARS = frozenset("\u200b\u200c\u200d\u2060\ufeff")
 TRUNCATION_MARKER = "…[truncated]"
 _MD_SPECIAL = re.compile(r"([\\`*_\[\]|~])")
 _MD_LINE_START = re.compile(r"^(\s*)([#>+\-=])")
@@ -116,13 +120,15 @@ SECRET_RULES: tuple[SecretRule, ...] = (
     SecretRule("GOOGLE-API-KEY", re.compile(r"(AIza[0-9A-Za-z_\-]{35})"), 1),
     SecretRule("PRIVATE-KEY", re.compile(r"(-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----)"), 1),
     SecretRule("URL-CREDENTIALS", re.compile(r"://([^/\s:@]+:[^/\s@]+)@"), 1),
-    SecretRule("AUTH-HEADER", re.compile(r"(?i)\b(?:bearer|basic)\s+([A-Za-z0-9._~+/=\-]{8,})"), 1),
+    SecretRule("AUTH-HEADER", re.compile(r"(?i)(?:\b(?:bearer|basic)|authorization[\"']?\s*[:=]\s*[\"']?token)"
+                                         r"\s+([A-Za-z0-9._~+/=\-]{8,})"), 1),
     SecretRule("URL-PARAM", re.compile(r"(?i)[?&;](?:access_token|token|api[_-]?key|apikey|secret|password|passwd|sig|signature)="
                                        r"([^&\s\"'<>]{6,})"), 1),
 )
+# Key runs are bounded so a long word-character line stays linear. A quoted value may hold any non-space character.
 _GENERIC_ASSIGNMENT = re.compile(
-    r"(?i)\b([A-Za-z0-9_.\-]*(?:secret|token|passwd|password|api[_\-]?key|access[_\-]?key|private[_\-]?key|credential)"
-    r"[A-Za-z0-9_.\-]*)[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9+/=_\-.~]{12,})[\"']?"
+    r"(?i)\b([A-Za-z0-9_.\-]{0,32}(?:secret|token|passw(?:or)?d|pass|pwd|api[_\-]?key|access[_\-]?key|private[_\-]?key"
+    r"|credential)[A-Za-z0-9_.\-]{0,32})[\"']?\s*[:=]\s*(?:\"([^\"\s]{6,})\"|'([^'\s]{6,})'|([A-Za-z0-9+/=_\-.~]{6,}))"
 )
 _PLACEHOLDER = re.compile(r"(?i)(example|placeholder|changeme|your[_\-]|xxxx|dummy|\$\{|\{\{|<|REDACTED)")
 
@@ -136,18 +142,15 @@ def redact_secrets(text: str) -> str:
         text = rule.pattern.sub(repl, text)
 
     def redact_generic(m: re.Match[str]) -> str:
-        return m.group(0) if _PLACEHOLDER.search(m.group(2)) else m.group(0).replace(m.group(2), "[REDACTED:GENERIC]")
+        value = m.group(2) or m.group(3) or m.group(4)
+        return m.group(0) if _PLACEHOLDER.search(value) else m.group(0).replace(value, "[REDACTED:GENERIC]")
 
     return _GENERIC_ASSIGNMENT.sub(redact_generic, text)
 
 
 def find_suspicious_unicode(text: str) -> list[tuple[int, str]]:
-    """(offset, codepoint name) for every bidi, zero-width or Unicode-tag character."""
-    return [
-        (i, unicodedata.name(c, f"U+{ord(c):04X}"))
-        for i, c in enumerate(text)
-        if c in BIDI_CHARS or c in ZERO_WIDTH_CHARS or 0xE0000 <= ord(c) < 0xE0080
-    ]
+    """(offset, codepoint name) for every invisible format character: bidi, zero-width, soft hyphen, Unicode tags..."""
+    return [(i, unicodedata.name(c, f"U+{ord(c):04X}")) for i, c in enumerate(text) if unicodedata.category(c) == "Cf"]
 
 
 def cap_text(text: str, max_len: int) -> str:
@@ -156,8 +159,10 @@ def cap_text(text: str, max_len: int) -> str:
 
 def snippet(text: str, max_len: int = 200) -> str:
     """Untrusted text -> one line: normalized, control-stripped, secret-redacted, whitespace-collapsed, capped."""
-    clean = sanitize_untrusted(text, max_chars=10**9)
-    return cap_text(" ".join(redact_secrets(clean).split()), max_len)
+    # Whitespace is collapsed before the cap, so the cut lands far past what is shown and a secret it splits stays out
+    # of the snippet; the cap comes before redaction, which then runs on bounded text.
+    clean = " ".join(visible_text(text).split())[: max_len * 4]
+    return cap_text(redact_secrets(clean), max_len)
 
 
 def escape_markdown(text: str, max_len: int = 2_000) -> str:

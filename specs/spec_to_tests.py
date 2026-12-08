@@ -43,9 +43,13 @@ class Contracts(BaseModel):
 
 def _split_params(params: str) -> list[str]:
     """Split on top-level commas only (ignore commas inside brackets, braces and string defaults), keep names."""
-    names, depth, cur, quote = [], 0, "", ""
+    names, depth, cur, quote, escaped = [], 0, "", "", False
     for ch in params + ",":
-        if quote:
+        if escaped:
+            escaped = False
+        elif quote and ch == "\\":
+            escaped = True
+        elif quote:
             quote = "" if ch == quote else quote
         elif ch in "'\"":
             quote = ch
@@ -55,7 +59,7 @@ def _split_params(params: str) -> list[str]:
             depth -= 1
         if ch == "," and depth == 0 and not quote:
             name = re.split(r"[:=]", cur)[0].strip().lstrip("*")
-            if name and name != "self":
+            if name and name not in ("self", "/"):  # a bare * or / only marks keyword- or positional-only
                 names.append(name)
             cur = ""
         else:

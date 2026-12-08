@@ -72,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sandbox", choices=["none", "bwrap"], default="none")
     ap.add_argument("--out", type=Path, default=project_root() / "evals" / "results.jsonl")
     a = ap.parse_args(argv)
+    if a.budget_usd <= 0:
+        ap.error("--budget-usd must be above 0: a budget of 0 means no cap at all")
     records = run_eval(a.examples, a.out, a.budget_usd, a.coder_model, a.sandbox)
     passed = sum(r.success for r in records)
     print(f"{passed}/{len(records)} passed; mean iterations "

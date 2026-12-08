@@ -32,6 +32,24 @@ def test_context_budget_drops_read_only_by_priority(tmp_path):
     assert build_context(tmp_path, ["ref2.py"], [], token_budget=100).over_budget
 
 
+def test_a_mock_reply_is_never_replayed_to_a_live_runner(tmp_path):
+    from core.types import AgentResponse
+
+    class LiveStandIn:
+        calls = 0
+
+        def run(self, request):
+            self.calls += 1
+            return AgentResponse(output="# Plan (live)", success=True, model="opus")
+
+    cache = PromptCache(tmp_path / "cache")
+    request = AgentRequest(role="architect", prompt="plan it", working_dir=str(tmp_path))
+    assert "mock" in cached_run(MockRunner(), request, cache).output
+    live = LiveStandIn()
+    assert cached_run(live, request, cache).output == "# Plan (live)" and live.calls == 1
+    assert cached_run(live, request, cache).cached and live.calls == 1
+
+
 def test_cache_only_serves_read_only_roles(tmp_path):
     (tmp_path / "a.py").write_text("v1")
     cache = PromptCache(tmp_path / "cache")
@@ -81,3 +99,20 @@ def test_a_corrupt_cache_entry_is_a_miss_and_is_rewritten(tmp_path, corrupt):
     assert not first.cached and len(runner.calls) == 1
     assert cached_run(runner, request, cache).cached and len(runner.calls) == 1  # the rewrite is a valid entry
     assert [p.name for p in (tmp_path / "cache").iterdir()] == [entry.name]      # no temp files left behind
+
+
+def test_a_tag_named_like_an_option_is_read_as_a_ref(tmp_path):
+    import subprocess
+
+    from adws.adw_modules import git_ops
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args], cwd=tmp_path,
+                       check=True, capture_output=True)
+
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-m", "first")
+    git("update-ref", "refs/tags/--output=PWNED", "HEAD")  # what a fetch can deliver
+    git("commit", "-q", "--allow-empty", "-m", "second")
+    assert git_ops.log_since(tmp_path, git_ops.last_tag(tmp_path)) == ["second"]
+    assert not any(p.name.startswith("PWNED") for p in tmp_path.iterdir())

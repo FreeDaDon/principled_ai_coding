@@ -1,7 +1,8 @@
 """Reading pack inputs safely: bounded JSON/YAML loading and a deterministic, non-escaping directory walk.
 
 Inputs are untrusted files. Nothing here executes them; symlinks are never followed, so a connector
-directory cannot point the scanner at ~/.ssh or ~/.aws.
+directory cannot point the scanner at ~/.ssh or ~/.aws. YAML aliases are refused, so a small file cannot expand
+into millions of nodes.
 """
 
 from __future__ import annotations
@@ -16,18 +17,31 @@ import yaml
 
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "dist", "__pycache__", ".mypy_cache", ".ruff_cache",
                        ".pytest_cache", ".pac"})
-MAX_STRUCTURED_BYTES = 10_000_000  # also bounds YAML alias expansion
+MAX_STRUCTURED_BYTES = 10_000_000
 DEFAULT_MAX_BYTES = 1_000_000
 
 
+class YamlAliasError(yaml.YAMLError):
+    """The YAML uses an alias (`*name`). Refused: nested aliases expand exponentially (billion laughs)."""
+
+
+class _NoAliasSafeLoader(yaml.SafeLoader):
+    def compose_node(self, parent: Any, index: Any) -> Any:
+        if self.check_event(yaml.AliasEvent):
+            mark = self.peek_event().start_mark
+            raise YamlAliasError(f"YAML aliases are not accepted in scanned inputs (line {mark.line + 1})")
+        return super().compose_node(parent, index)
+
+
 def load_structured(path: Path) -> Any:
-    """Parse a JSON or YAML file (by extension; JSON for anything else). Oversized files raise ValueError."""
+    """Parse a JSON or YAML file (by extension; JSON for anything else). Oversized files raise ValueError, YAML
+    aliases raise YamlAliasError, and nesting deeper than the interpreter allows raises RecursionError."""
     path = Path(path)
     if path.stat().st_size > MAX_STRUCTURED_BYTES:
         raise ValueError(f"{path.name} exceeds {MAX_STRUCTURED_BYTES} bytes")
     text = path.read_text(encoding="utf-8")
     if path.suffix.lower() in {".yml", ".yaml"}:
-        return yaml.safe_load(text)
+        return yaml.load(text, Loader=_NoAliasSafeLoader)  # noqa: S506 - a SafeLoader subclass
     return json.loads(text)
 
 
@@ -43,22 +57,28 @@ def get_field(record: dict[str, Any], dotted: str) -> Any:
     return current
 
 
-def is_skipped_file(path: Path) -> bool:
-    """Symlinks and .env files are never read."""
-    return path.is_symlink() or path.name.lower().startswith(".env")
+def is_env_file(path: Path) -> bool:
+    """`.env` and `.env.<name>`: secrets files whose contents are never read."""
+    name = path.name.lower()
+    return name == ".env" or name.startswith(".env.")
 
 
-def iter_files(root: Path) -> Iterator[Path]:
-    """Deterministically walk `root`, pruning vendored/ephemeral directories and skipping unsafe files."""
+def iter_files(root: Path, include_hidden_and_vendored: bool = False) -> Iterator[Path]:
+    """Deterministically walk `root`, never following symlinks. By default vendored/ephemeral directories (SKIP_DIRS)
+    are pruned and `.env` files skipped. With `include_hidden_and_vendored` (connector intake, where payloads hide in
+    `dist/` and `node_modules/`) only `.git` is pruned and `.env` files are yielded: the caller reports them unread."""
+    def wanted(file: Path) -> bool:
+        return not file.is_symlink() and (include_hidden_and_vendored or not is_env_file(file))
+
     if root.is_file():
-        if not is_skipped_file(root):
+        if wanted(root):
             yield root
         return
+    pruned = {".git"} if include_hidden_and_vendored else SKIP_DIRS
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not (Path(dirpath) / d).is_symlink())
+        dirnames[:] = sorted(d for d in dirnames if d not in pruned and not (Path(dirpath) / d).is_symlink())
         for name in sorted(filenames):
-            file = Path(dirpath) / name
-            if not is_skipped_file(file):
+            if wanted(file := Path(dirpath) / name):
                 yield file
 
 

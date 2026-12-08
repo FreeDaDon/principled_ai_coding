@@ -22,6 +22,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false  # this job holds ANTHROPIC_API_KEY; the GitHub token need not sit on disk too
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"

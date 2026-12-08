@@ -126,6 +126,16 @@ def release(
     runner: Runner | None = None, jev: JevClient | None = None,
 ) -> int:
     pyproject, changelog = root / "pyproject.toml", root / "CHANGELOG.md"
+    originals = {p: p.read_text() if p.exists() else None for p in (pyproject, changelog)}
+
+    def undo() -> None:
+        """A failed build or commit leaves no bump behind, so a rerun releases the same version, not the next one."""
+        for path, text in originals.items():
+            if text is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(text)
+
     old, new = bump_pyproject(pyproject, kind)
     commits = git_ops.log_since(root, git_ops.last_tag(root)) if git_ops.is_repo(root) else []
     entry, source = changelog_entry(commits, new, use_ai, runner, root, jev)
@@ -134,12 +144,15 @@ def release(
     if build:
         result = run_command("uv build", root, timeout_s=600, env=safe_subprocess_env())
         if result.exit_code != 0:
-            print(f"FAIL: `uv build` exit {result.exit_code}\n{result.output[-1500:]}")
+            undo()
+            print(f"FAIL: `uv build` exit {result.exit_code}; version and changelog left as they were\n"
+                  f"{result.output[-1500:]}")
             return 1
         steps.append("built dist/")
     if commit:
         if not git_ops.commit(root, ["pyproject.toml", "CHANGELOG.md"], f"release: v{new}"):
-            print("FAIL: git commit failed")
+            undo()
+            print("FAIL: git commit failed; version and changelog left as they were")
             return 1
         steps.append("committed")
         if tag:

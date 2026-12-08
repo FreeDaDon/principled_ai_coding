@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -55,5 +56,36 @@ def test_bwrap_blocks_network_and_hides_home_but_keeps_the_workdir(tmp_path):
     assert (tmp_path / "written.txt").read_text() == "ok"
 
 
+@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bubblewrap not installed")
+def test_bwrap_keeps_the_workdir_git_dir_read_only(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text("clean")
+    hook = "open('.git/config', 'a').write('[core] fsmonitor = evil')"
+    result = run_command(f'{{python}} -c "{hook}"', tmp_path, sandbox="bwrap")
+    assert result.exit_code != 0 and "Read-only file system" in result.output
+    assert (tmp_path / ".git" / "config").read_text() == "clean"
+
+
+def test_timeout_kills_background_children_and_returns_promptly(tmp_path):
+    started = time.monotonic()
+    result = run_command("sh -c '(sleep 2; touch survivor) & echo started; sleep 30'", tmp_path, timeout_s=1)
+    assert result.exit_code == 124 and "started" in result.output
+    assert time.monotonic() - started < 10
+    time.sleep(2.5)
+    assert not (tmp_path / "survivor").exists()
+
+
+def test_agent_code_gets_no_terminal_and_undecodable_output_is_kept(tmp_path):
+    probe = "{python} -c \"import sys; print(sys.stdin.read() == ''); sys.stdout.flush(); sys.stdout.buffer.write(b'\\xff')\""
+    result = run_command(probe, tmp_path)
+    assert result.exit_code == 0 and result.output.startswith("True") and "\ufffd" in result.output
+
+
 def test_interpreter_placeholder_expands(tmp_path):
     assert sys.executable in run_command("{python} -c pass", tmp_path).command
+
+
+def test_a_shell_override_of_the_example_source_never_reaches_agent_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAC_EXAMPLE_SRC", "/somewhere/solution/src")
+    result = run_command("{python} -c \"import os; print(os.environ.get('PAC_EXAMPLE_SRC', 'unset'))\"", tmp_path)
+    assert result.output.strip() == "unset"

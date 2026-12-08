@@ -17,17 +17,17 @@ from typing import Any
 from core.packs.gcp_sre import events as ev
 from core.packs.gcp_sre.logs import normalize
 from core.security import snippet
-from core.types import AnalysisReport, Finding, FindingSeverity
+from core.types import SEVERITY_ORDER, AnalysisReport, Finding, FindingSeverity
 
 TOOL = "node_trace"
 DEFAULT_REPEAT_THRESHOLD = 5
 MAX_FRAMES_IN_EVIDENCE = 6
 MAX_GROUPS = 500
 
-_HEADER = re.compile(r"(?:^|[\s\]:>])(?P<type>KafkaJS\w+|(?:[A-Za-z_$][\w$]*)?(?:Error|Exception))"
+_HEADER = re.compile(r"(?:^|[\s\]:>])(?P<type>KafkaJS\w{1,100}|(?:[A-Za-z_$][\w$]{0,100})?(?:Error|Exception))"
                      r"(?:\s*\[(?P<code>[A-Z][A-Z0-9_]+)\])?:\s*(?P<msg>.*)$")
 _CAUSE = re.compile(r"^\s*(?:Caused by:|\[cause\]:)\s*(?P<rest>.*)$")
-_FRAME_FN = re.compile(r"^\s*at (?:async )?(?P<fn>.+?) \((?P<loc>.+)\)\s*$")
+_FRAME_FN = re.compile(r"^\s*at (?:async )?(?P<fn>.{1,300}?) \((?P<loc>.{1,1000})\)\s*$")
 _FRAME_BARE = re.compile(r"^\s*at (?:async )?(?P<loc>\S+)\s*$")
 _LOC = re.compile(r"^(?P<file>.+?):(?P<line>\d+)(?::(?P<col>\d+))?$")
 _NODE_MODULES = re.compile(r"node_modules[\\/](?P<pkg>@[^\\/]+[\\/][^\\/]+|[^\\/]+)")
@@ -87,8 +87,9 @@ class Trace:
 
 def looks_like_node_trace(path: Path) -> bool:
     head = ev.sniff(path, 200_000)
-    return bool(re.search(r"^\s+at (?:async )?.+:\d+(?::\d+)?\)?\s*$", head, re.MULTILINE)
-                or re.search(r"\\n\s*at (?:async )?[^\\]+:\d+(?::\d+)?\)?", head))  # frames inside JSON strings
+    # [ \t], not \s: under MULTILINE \s crosses newlines, and a run of blank lines turned this quadratic.
+    return bool(re.search(r"^[ \t]+at (?:async )?[^\n]{1,1000}:\d+(?::\d+)?\)?[ \t]*$", head, re.MULTILINE)
+                or re.search(r"\\n\s*at (?:async )?[^\\]{1,300}:\d+(?::\d+)?\)?", head))  # frames inside JSON strings
 
 
 def classify_frame(file: str) -> str:
@@ -220,11 +221,11 @@ def analyze_events(events: list[ev.Event], source: str, **opts: Any) -> tuple[li
                 marker_hits[rule_id] = (count + 1, first)
         for trace in extract_traces(e.message, e.ts, e.host):
             total += 1
-            key = trace.signature
-            if key not in groups and len(groups) >= MAX_GROUPS:
-                continue
-            groups.setdefault(key, _Group(trace)).add(trace)
+            groups.setdefault(trace.signature, _Group(trace)).add(trace)
     findings = [_classify(g, source, threshold) for g in groups.values()]
+    groups_truncated = max(0, len(findings) - MAX_GROUPS)
+    if groups_truncated:  # keep the most severe (then most frequent) signatures, never the first ones seen
+        findings = sorted(findings, key=lambda f: (-SEVERITY_ORDER[f.severity], -f.evidence["count"]))[:MAX_GROUPS]
     for rule_id, sev, title, _, rec in _MARKERS:
         if rule_id in marker_hits:
             count, first = marker_hits[rule_id]
@@ -236,7 +237,7 @@ def analyze_events(events: list[ev.Event], source: str, **opts: Any) -> tuple[li
     hot_files = Counter(g.trace.top_app_frame.file for g in groups.values() if g.trace.top_app_frame)
     packages = Counter(m.group("pkg") for g in groups.values() if g.trace.top_frame and not g.trace.top_app_frame
                        and (m := _NODE_MODULES.search(g.trace.top_frame.file)))
-    metrics = {"traces": total, "unique_signatures": len(groups),
+    metrics = {"traces": total, "unique_signatures": len(groups), "groups_truncated": groups_truncated,
                "top_signatures": [{"error_type": g.trace.type, "message": snippet(g.trace.message, 160), "count": g.count,
                                    "top_app_frame": g.trace.top_app_frame.render() if g.trace.top_app_frame else None,
                                    "first_seen": _iso(g.first), "last_seen": _iso(g.last)} for g in ranked[:10]],
@@ -249,5 +250,6 @@ def analyze_file(path: Path, **opts: Any) -> AnalysisReport:
     path = Path(path)
     events = ev.load_events(path)
     findings, metrics = analyze_events(events, path.name, **opts)
+    metrics["events_capped"] = len(events) >= ev.MAX_EVENTS  # the loader stops at MAX_EVENTS; later events are unread
     return AnalysisReport(pack="gcp_sre", tool=TOOL, input=str(path), findings=findings, metrics=metrics,
                           summary=f"{metrics['traces']} stack trace(s), {metrics['unique_signatures']} unique signature(s)")

@@ -15,6 +15,15 @@ ROOT = Path(__file__).resolve().parents[2]
 COMMIT = re.compile(r"\bgit\b[^;&|\n]*\bcommit\b")
 VALUE_FLAGS = {"-m", "-F", "-c", "-C", "-t", "--message", "--file", "--author", "--date", "--template"}
 SEPARATORS = {"&&", "||", ";", "|"}
+# Repointing the hooks directory for one command (`git -c core.hooksPath=/dev/null commit`, or the GIT_CONFIG_*
+# environment variables) skips the git hook while the repo config still says .githooks.
+HOOKS_OVERRIDE = re.compile(r"(?i)hookspath|\bGIT_CONFIG_")
+
+
+def _no_verify(tok: str) -> bool:
+    """git accepts any unambiguous prefix of a long option: --no-veri works like --no-verify (--no-ver is ambiguous
+    with --no-verbose, so git rejects it)."""
+    return len(tok) >= len("--no-veri") and "--no-verify".startswith(tok)
 
 
 def bypasses(args: str) -> bool:
@@ -33,7 +42,7 @@ def bypasses(args: str) -> bool:
             skip = False
         elif tok in VALUE_FLAGS:
             skip = True
-        elif tok == "--no-verify" or (tok.startswith("-") and not tok.startswith("--") and "n" in tok[1:]):
+        elif _no_verify(tok) or (tok.startswith("-") and not tok.startswith("--") and "n" in tok[1:]):
             return True
     return False
 
@@ -43,7 +52,8 @@ def main() -> int:
     match = COMMIT.search(command)
     if not match:
         return 0
-    if bypasses(command[match.end():]):
+    line_start = command.rfind("\n", 0, match.start()) + 1  # earlier lines (a heredoc message) are not this command
+    if HOOKS_OVERRIDE.search(command[line_start:match.end()]) or bypasses(command[match.end():]):
         print("Blocked: `git commit --no-verify` / `-n` skips the gate. Fix the failures instead.", file=sys.stderr)
         return 2
     hooks_path = subprocess.run(["git", "-C", str(ROOT), "config", "core.hooksPath"], capture_output=True, text=True)

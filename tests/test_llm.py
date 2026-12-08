@@ -56,6 +56,7 @@ def test_every_agent_call_carries_the_deny_policy():
         cmd = ClaudeRunner().build_command(req(role))
         deny = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["deny"]
         assert {"Read(~/.ssh/**)", "Read(**/.env)", "Read(~/.aws/**)", "Write(**/.env)"} <= set(deny)
+        assert {"Edit(**/.git/**)", "Write(**/.git/**)", "Write(**/.venv/**)", "Write(**/.pac/**)"} <= set(deny)
 
 
 def test_reference_solution_is_refused_next_to_a_live_runner(tmp_path):

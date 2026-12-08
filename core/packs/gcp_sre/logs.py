@@ -47,9 +47,9 @@ def _sig(rule_id: str, severity: FindingSeverity, category: str, title: str, pat
 
 SIGNATURES: tuple[Signature, ...] = (
     _sig("KAFKA-BROKER-UNAVAILABLE", "high", "kafka", "Kafka brokers unreachable or leaderless",
-         r"Broker may not be available|LEADER_NOT_AVAILABLE|BrokerNotAvailable|Connection to node -?\d+ [^\n]*could not be "
+         r"Broker may not be available|LEADER_NOT_AVAILABLE|BrokerNotAvailable|Connection to node -?\d+ [^\n]{0,300}?could not be "
          r"established|NotLeaderForPartition|NOT_LEADER_(?:OR_FOLLOWER|FOR_PARTITION)|KafkaJSConnectionError|"
-         r"KafkaJSBrokerNotFound|ECONNREFUSED[^\n]*:9092|no brokers available",
+         r"KafkaJSBrokerNotFound|ECONNREFUSED[^\n]{0,300}?:9092|no brokers available",
          "Check broker health and controller election, then network paths/firewalls from clients to :9092/:9093."),
     _sig("KAFKA-REBALANCE", "high", "kafka", "Consumer group rebalance storm",
          r"rebalanc(?:e|ing)|Revoking previously assigned partitions|REBALANCE_IN_PROGRESS|group is rebalancing",
@@ -59,7 +59,7 @@ SIGNATURES: tuple[Signature, ...] = (
          r"session timeout|max\.poll\.interval\.ms|CommitFailedException|UNKNOWN_MEMBER_ID|Member \S+ (?:has left|sending LeaveGroup)",
          "Reduce batch size or raise max.poll.interval.ms; check for GC pauses or blocked handlers."),
     _sig("KAFKA-OFFSET-RESET", "medium", "kafka", "Offset out of range / offset reset (possible data loss or replay)",
-         r"OffsetOutOfRange|OFFSET_OUT_OF_RANGE|Resetting offset for partition|Fetch position [^\n]* is out of range",
+         r"OffsetOutOfRange|OFFSET_OUT_OF_RANGE|Resetting offset for partition|Fetch position [^\n]{0,300}? is out of range",
          "Confirm retention vs consumer downtime; decide between earliest (replay) and latest (skip) deliberately."),
     _sig("KAFKA-ISR", "high", "kafka", "Under-replicated partitions / ISR below minimum",
          r"Shrinking ISR|UnderReplicatedPartitions|NOT_ENOUGH_REPLICAS|NotEnoughReplicas|min\.insync\.replicas",
@@ -73,11 +73,11 @@ SIGNATURES: tuple[Signature, ...] = (
          r"ProducerFenced|Failed to send",
          "Check broker availability, message.max.bytes vs payload size, and delivery.timeout.ms."),
     _sig("KAFKA-DISK", "critical", "kafka", "Broker storage failure",
-         r"KafkaStorageException|No space left on device|Log directory [^\n]* has failed",
+         r"KafkaStorageException|No space left on device|Log directory [^\n]{0,300}? has failed",
          "Free or extend the broker disk immediately; a full log dir takes the broker offline."),
     _sig("SPLUNK-PIPELINE-BLOCKED", "high", "observability", "Splunk ingestion is blocked or dropping events (logs may be missing)",
-         r"blocked=true|queue is full|Forwarder [^\n]*dropp|TcpOutputProc[^\n]*blocked|Dropping \d+ events|"
-         r"license[^\n]*(?:violation|exceeded)",
+         r"blocked=true|queue is full|Forwarder [^\n]{0,300}?dropp|TcpOutputProc[^\n]{0,300}?blocked|Dropping \d+ events|"
+         r"license[^\n]{0,300}?(?:violation|exceeded)",
          "Restore ingestion first; treat gaps in this data as unknown, not as healthy."),
     _sig("SRE-OOM", "high", "runtime", "Out-of-memory kills",
          r"OOMKilled|Out of memory: Kill(?:ed)? process|Container terminated on signal 9|Memory limit of \d+ MiB exceeded|"
@@ -88,7 +88,7 @@ SIGNATURES: tuple[Signature, ...] = (
          r"Readiness probe failed|startup probe failed",
          "Inspect the previous container's logs and the most recent config/secret/image change."),
     _sig("SRE-DB-POOL", "high", "runtime", "Database connection pool exhaustion",
-         r"connection pool[^\n]*(?:exhausted|timeout)|too many connections|remaining connection slots are reserved|"
+         r"connection pool[^\n]{0,300}?(?:exhausted|timeout)|too many connections|remaining connection slots are reserved|"
          r"Timeout acquiring (?:a )?connection|Cannot acquire connection",
          "Check pool size x replicas against the database max_connections; look for leaked connections."),
     _sig("SRE-CAPACITY", "high", "runtime", "No capacity to serve requests",
@@ -98,7 +98,7 @@ SIGNATURES: tuple[Signature, ...] = (
          r"RESOURCE_EXHAUSTED|quota exceeded|rateLimitExceeded|429 Too Many Requests",
          "Check the quota in the console; add backoff or request an increase."),
     _sig("SRE-PERMISSION", "medium", "gcp", "Permission denied calling a GCP API",
-         r"PERMISSION_DENIED|403 Forbidden|Caller does not have|does not have [^\n]* permission|"
+         r"PERMISSION_DENIED|403 Forbidden|Caller does not have|does not have [^\n]{0,300}? permission|"
          r"insufficient authentication scopes",
          "Identify the calling service identity and the missing role; grant the narrowest role, never owner/editor."),
     _sig("SRE-DEADLINE", "medium", "runtime", "Timeouts / deadline exceeded",
@@ -251,5 +251,6 @@ def analyze_file(path: Path, **opts: Any) -> AnalysisReport:
     path = Path(path)
     events = ev.load_events(path)
     findings, metrics = analyze_events(events, path.name, **opts)
+    metrics["events_capped"] = len(events) >= ev.MAX_EVENTS  # the loader stops at MAX_EVENTS; later events are unread
     return AnalysisReport(pack="gcp_sre", tool=TOOL, input=str(path), findings=findings, metrics=metrics,
                           summary=f"{len(findings)} finding(s) from {len(events)} log event(s)")

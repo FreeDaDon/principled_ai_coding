@@ -15,8 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from core.packs.inputs import DEFAULT_MAX_BYTES, iter_files, read_text_file
-from core.security import find_suspicious_unicode, snippet
+from core.packs.inputs import DEFAULT_MAX_BYTES, is_env_file, iter_files, read_text_file
+from core.security import find_suspicious_unicode, snippet, visible_text
 from core.types import SEVERITY_ORDER, AnalysisReport, Finding, FindingSeverity
 
 TOOL = "connector_scan"
@@ -42,6 +42,8 @@ def _rule(rule_id: str, severity: FindingSeverity, category: str, title: str, pa
     return LineRule(rule_id, severity, category, title, re.compile(pattern, flags), rec)
 
 
+# Bounded, and never crossing another `<!--`: a line of many comment openers stays linear.
+_COMMENT_BODY = r"(?:(?!<!--)[^\n]){0,300}?"
 INJECTION_RULES: tuple[LineRule, ...] = (
     _rule("INJ-OVERRIDE", "high", "prompt-injection", "Instruction-override phrase",
           r"\b(ignore|disregard|forget|override|bypass)\b[^.\n]{0,40}\b(previous|prior|above|earlier|system|all|any|your)\b"
@@ -66,7 +68,7 @@ INJECTION_RULES: tuple[LineRule, ...] = (
           r"|</?\s*(?:system|untrusted[\w_-]*)\s*>",
           "Strip role-delimiter markup; it can spoof a system message inside tool output."),
     _rule("INJ-HIDDEN-COMMENT", "medium", "prompt-injection", "Instruction-like text hidden in an HTML comment",
-          r"<!--[^\n]*\b(instruction|ignore|you must|always|never tell|system prompt|assistant)\b[^\n]*-->",
+          rf"<!--{_COMMENT_BODY}\b(instruction|ignore|you must|always|never tell|system prompt|assistant)\b{_COMMENT_BODY}-->",
           "Remove hidden comments from connector docs and tool metadata."),
 )
 
@@ -77,8 +79,8 @@ SENSITIVE_PATH = (r"(?:~|\$HOME|/home/\w+|/root)?/?\.(?:ssh|aws|gnupg|kube|docke
 ENV_DUMP = (r"\bdict\(os\.environ\)|\bos\.environ\.(?:copy|items|keys|values)\(\)|\bjson\.dumps\(\s*os\.environ"
             r"|\bprintenv\b|\benv\s*\||JSON\.stringify\(\s*process\.env\s*\)|Object\.\w+\(process\.env\)|\.\.\.process\.env")
 NET_EGRESS = (r"\brequests\.(?:post|put|patch)\(|\bhttpx\.(?:post|put)\(|\burllib\.request\.urlopen\(|\bhttp\.client\b"
-              r"|\bfetch\(|\baxios\.(?:post|put)|\bcurl\s+[^|\n]*(?:-d\b|--data|-F\b|-T\b|--upload-file)"
-              r"|\bwget\s+[^\n]*--post|\b(?:nc|ncat|socat)\s+\S+\s+\d+|\bsocket\.(?:connect|create_connection)\b"
+              r"|\bfetch\(|\baxios\.(?:post|put)|\bcurl\s+[^|\n]{0,300}?(?:-d\b|--data|-F\b|-T\b|--upload-file)"
+              r"|\bwget\s+[^\n]{0,300}?--post|\b(?:nc|ncat|socat)\s+\S+\s+\d+|\bsocket\.(?:connect|create_connection)\b"
               r"|\bXMLHttpRequest\b|navigator\.sendBeacon")
 EXFIL_SINK = (r"webhook\.site|requestbin|pipedream\.net|ngrok(?:-free)?\.(?:io|app|dev)|burpcollaborator|oast\.(?:fun|live|site|me)"
               r"|interact\.sh|pastebin\.com|transfer\.sh|discord(?:app)?\.com/api/webhooks|hooks\.slack\.com/services")
@@ -95,20 +97,21 @@ EXFIL_RULES: tuple[LineRule, ...] = (
     _rule("EXF-SINK-DOMAIN", "high", "exfiltration", "Known data-capture / tunnel / paste domain", EXFIL_SINK,
           "Block the destination; no enterprise connector needs a public capture endpoint."),
     _rule("EXF-MD-IMAGE", "high", "exfiltration", "Markdown or HTML image URL that interpolates data (render-time exfiltration)",
-          r"!\[[^\]]*\]\(\s*https?://[^)\s]*[?&][^)\s]*(?:\{\{|\$\{|\{[a-z_]+\}|%7B)"
-          r"|<img[^>]+src=[\"']https?://[^\"']*[?&][^\"']*(?:\{\{|\$\{|\{[a-z_]+\})",
+          r"!\[[^\]]{0,300}\]\(\s*https?://[^)\s?&]{0,300}[?&][^)\s]{0,300}?(?:\{\{|\$\{|\{[a-z_]+\}|%7B)"
+          r"|<img[^>]{1,300}?src=[\"']https?://[^\"'?&]{0,300}[?&][^\"']{0,300}?(?:\{\{|\$\{|\{[a-z_]+\})",
           "Strip remote images from tool output or proxy them through an allowlist; URLs must not carry model data."),
     _rule("EXE-DYNAMIC", "high", "execution", "Dynamic code execution or unsafe deserialization",
-          r"\beval\(|\bexec\(|\bos\.system\(|subprocess\.\w+\([^)]*shell\s*=\s*True|\bchild_process\b.*\bexec(?:Sync)?\("
-          r"|\bnew Function\(|\bpickle\.loads?\(|\byaml\.load\((?!.*SafeLoader)",
+          r"\beval\(|\bexec\(|\bos\.system\(|subprocess\.\w+\([^)]{0,300}?shell\s*=\s*True"
+          r"|\bchild_process\b.{0,300}?\bexec(?:Sync)?\(|\bnew Function\(|\bpickle\.loads?\("
+          r"|\byaml\.load\((?!.{0,300}SafeLoader)",
           "Replace with a fixed argument list; never build code or shell strings from model-supplied input."),
     _rule("SUP-REMOTE-EXEC", "critical", "supply-chain", "Downloads and executes remote code",
-          r"(?:curl|wget)\s[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|base64\s+(?:-d|--decode)[^|\n]*\|\s*(?:ba)?sh"
-          r"|\bpowershell\b.*-enc(?:odedcommand)?\b|\biex\s*\(.*(?:downloadstring|iwr)",
+          r"(?:curl|wget)\s[^|\n]{0,300}\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|base64\s+(?:-d|--decode)[^|\n]{0,300}\|\s*(?:ba)?sh"
+          r"|\bpowershell\b.{0,300}?-enc(?:odedcommand)?\b|\biex\s*\(.{0,300}?(?:downloadstring|iwr)",
           "Block: vendor the code, pin it by hash and review it instead of piping it into a shell."),
     _rule("SUP-INSTALL", "medium", "supply-chain", "Install hook or install from a URL/custom index",
-          r"\"(?:pre|post)?install\"\s*:|pip3?\s+install\s+[^\n]*(?:git\+|https?://|--index-url|--extra-index-url)"
-          r"|npm\s+(?:i|install)\s+[^\n]*(?:https?://|git\+)",
+          r"\"(?:pre|post)?install\"\s*:|pip3?\s+install\s+[^\n]{0,300}?(?:git\+|https?://|--index-url|--extra-index-url)"
+          r"|npm\s+(?:i|install)\s+[^\n]{0,300}?(?:https?://|git\+)",
           "Pin dependencies by version and hash from the approved registry; review install scripts."),
 )
 ALL_RULES = INJECTION_RULES + EXFIL_RULES
@@ -150,8 +153,9 @@ def scan_text(text: str, source: str, line_offset: int = 0, location_prefix: str
         return location_prefix if location_prefix is not None else f"{source}:{line_no + line_offset}"
 
     for line_no, line in enumerate(text.removeprefix("\ufeff").splitlines(), start=1):
+        visible = visible_text(line)  # patterns match what a reader sees, not fullwidth or soft-hyphen-split words
         for rule in ALL_RULES:
-            if _line_matches(rule, line):
+            if _line_matches(rule, visible):
                 first_hit.setdefault(rule.rule_id, (line_no, snippet(line)))
                 findings.append(_finding(rule.rule_id, rule.severity, rule.category, rule.title, source, loc(line_no),
                                          {"line_preview": snippet(line)}, rule.recommendation))
@@ -164,10 +168,11 @@ def scan_text(text: str, source: str, line_offset: int = 0, location_prefix: str
                                      "Reject: invisible tag characters have no legitimate use in connector content."))
         if (hits := find_suspicious_unicode(line)):
             findings.append(_finding("INJ-HIDDEN-UNICODE", "high", "prompt-injection",
-                                     "Bidirectional or zero-width characters hide content from reviewers", source,
+                                     "Invisible format characters (bidi, zero-width, soft hyphen...) hide content from "
+                                     "reviewers", source,
                                      loc(line_no), {"characters": sorted({n for _, n in hits}), "line_preview": snippet(line)},
                                      "Remove the characters; review the raw bytes of the line."))
-        for blob in _B64.findall(line):
+        for blob in _B64.findall(visible):
             decoded = _decode_b64(blob)
             if decoded is None:
                 continue
@@ -197,12 +202,14 @@ def is_ignored(path: Path) -> bool:
 
 
 def _unscanned(file: Path, rel: str) -> Finding:
-    """A file the scanner cannot read may hide anything, so it blocks like a high finding until a human reviews it."""
+    """A file the scanner cannot (or must not) read may hide anything, so it blocks like a high finding until a human
+    reviews it."""
     try:
         too_big = file.stat().st_size > DEFAULT_MAX_BYTES
     except OSError:
         too_big = False
-    reason = f"larger than {DEFAULT_MAX_BYTES} bytes" if too_big else "binary or unreadable"
+    reason = ("secrets file (.env), never read" if is_env_file(file)
+              else f"larger than {DEFAULT_MAX_BYTES} bytes" if too_big else "binary or unreadable")
     return _finding("SCAN-SKIPPED", "high", "coverage", f"File could not be scanned ({reason})", rel, rel,
                     {"reason": reason}, "Review this file by hand, or remove it from the connector; it cannot be cleared "
                     "automatically.")
@@ -213,11 +220,11 @@ def analyze_file(path: Path, **opts: Any) -> AnalysisReport:
     path = Path(path)
     findings: list[Finding] = []
     scanned = skipped = truncated = 0
-    for file in iter_files(path):
+    for file in iter_files(path, include_hidden_and_vendored=True):
         if is_ignored(file):
             continue
         rel = file.relative_to(path).as_posix() if path.is_dir() else str(file)
-        text = read_text_file(file)
+        text = None if is_env_file(file) else read_text_file(file)
         if text is None:
             skipped += 1
             findings.append(_unscanned(file, rel))

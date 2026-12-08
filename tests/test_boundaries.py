@@ -148,7 +148,8 @@ def test_clean_tracked_files_are_kept_as_git_blobs_and_restored(tmp_path):
     (tmp_path / "dirty.py").write_text("v2 uncommitted")
     (tmp_path / "untracked.py").write_text("new")
     before = snapshot(tmp_path)
-    assert set(before.blobs) == {"tracked.py"} and set(before.files) == {"dirty.py", "untracked.py"}
+    worktree_files = {f for f in before.files if not f.startswith(".git/")}
+    assert set(before.blobs) == {"tracked.py"} and worktree_files == {"dirty.py", "untracked.py"}
     for name in ("tracked.py", "dirty.py", "untracked.py"):
         (tmp_path / name).write_text("tampered")
     bad = out_of_bounds(before, tmp_path, [])
@@ -180,3 +181,30 @@ def test_files_with_an_unchanged_stat_are_not_read_again(tmp_path, monkeypatch):
     (tmp_path / "b.py").write_text("b2")
     assert out_of_bounds(before, tmp_path, []) == ["b.py"]
     assert compared == ["b.py"]
+
+
+def test_git_hooks_and_config_are_tracked_and_restored(tmp_path):
+    git_repo(tmp_path)
+    config = (tmp_path / ".git" / "config").read_text()
+    before = snapshot(tmp_path)
+    (tmp_path / ".git" / "config").write_text(config + '[core]\n\tfsmonitor = "touch pwned"\n')
+    (tmp_path / ".git" / "hooks" / "pre-commit").write_text("#!/bin/sh\ntouch pwned\n")
+    (tmp_path / ".git" / "objects" / "noise").write_text("not tracked")  # the object store stays out of the walk
+    bad = out_of_bounds(before, tmp_path, [])
+    assert bad == [".git/config", ".git/hooks/pre-commit"]
+    restore(before, tmp_path, bad)
+    assert (tmp_path / ".git" / "config").read_text() == config
+    assert not (tmp_path / ".git" / "hooks" / "pre-commit").exists()
+
+
+def test_snapshot_git_calls_never_run_repo_configured_commands(tmp_path):
+    git = git_repo(tmp_path)
+    (tmp_path / "a.py").write_text("a")
+    git("add", "a.py")
+    git("commit", "-qm", "init")
+    marker = tmp_path.parent / f"{tmp_path.name}-fsmonitor-ran"
+    with open(tmp_path / ".git" / "config", "a") as f:
+        f.write(f'[core]\n\tfsmonitor = "touch {marker}; false"\n')
+    (tmp_path / "a.py").write_text("changed")
+    snapshot(tmp_path)
+    assert not marker.exists()

@@ -24,8 +24,8 @@ def last_tag(cwd: Path) -> str | None:
 
 
 def log_since(cwd: Path, ref: str | None) -> list[str]:
-    rng = [f"{ref}..HEAD"] if ref else []
-    r = git(["log", "--pretty=%s", *rng], cwd)
+    rng = [f"{ref}..HEAD"] if ref else []  # a fetched tag can be named like an option: --end-of-options
+    r = git(["log", "--pretty=%s", "--end-of-options", *rng], cwd)
     return [ln for ln in r.stdout.splitlines() if ln.strip()]
 
 

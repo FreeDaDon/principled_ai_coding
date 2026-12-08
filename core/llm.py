@@ -42,6 +42,10 @@ AGENT_SETTINGS = {"permissions": {"deny": [
     *(f"{tool}({pattern})" for tool in ("Read", "Edit", "Write")
       for pattern in ("**/.env", "**/.env.*", "~/.ssh/**", "~/.aws/**", "~/.config/gcloud/**", "~/.config/gh/**",
                       "~/.docker/config.json", "~/.netrc", "~/.kube/**", "~/.claude/.credentials.json")),
+    # Paths the edit-bounds snapshot skips for speed, and that run code later (git hooks/config, a venv's .pth
+    # files, node_modules) or replay verdicts (.pac/cache).
+    *(f"{tool}({pattern})" for tool in ("Edit", "Write")
+      for pattern in ("**/.git/**", "**/.venv/**", "**/node_modules/**", "**/.pac/**")),
 ]}}
 
 

@@ -24,11 +24,22 @@ from core.types import SEVERITY_ORDER, AnalysisReport, Finding, FindingSeverity
 TOOL = "mcp_manifest"
 SEVERITY_WEIGHTS = {"critical": 40, "high": 20, "medium": 8, "low": 3, "info": 0}
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
-SHELLS = frozenset({"sh", "bash", "zsh", "dash", "cmd", "cmd.exe", "powershell", "pwsh", "powershell.exe"})
+SHELLS = frozenset({"sh", "bash", "zsh", "dash", "cmd", "powershell", "pwsh"})
 INLINE_FLAGS = {"python": ("-c",), "python3": ("-c",), "node": ("-e", "--eval"), "deno": ("eval",), "ruby": ("-e",),
                 "perl": ("-e",), "sh": ("-c",), "bash": ("-c",), "zsh": ("-c",), "cmd": ("/c", "/k"),
                 "powershell": ("-command", "-c", "-encodedcommand", "-enc"), "pwsh": ("-command", "-c", "-enc")}
 PACKAGE_RUNNERS = frozenset({"npx", "bunx", "uvx", "pipx", "pnpm", "dlx"})
+# `docker run` options that take the next argument as their value (so it is not mistaken for the image).
+DOCKER_VALUE_FLAGS = frozenset({
+    "-a", "--attach", "--add-host", "--cap-add", "--cap-drop", "--cgroupns", "--cidfile", "--cpus", "--cpu-shares",
+    "-c", "--device", "--dns", "--entrypoint", "-e", "--env", "--env-file", "--expose", "--gpus", "--group-add",
+    "-h", "--hostname", "--ipc", "-l", "--label", "--log-driver", "--log-opt", "-m", "--memory", "--mount", "--name",
+    "--net", "--network", "--network-alias", "--pid", "--platform", "-p", "--publish", "--pull", "--restart",
+    "--runtime", "--security-opt", "--shm-size", "--stop-signal", "--tmpfs", "-u", "--user", "--ulimit", "--userns",
+    "--uts", "-v", "--volume", "--volumes-from", "-w", "--workdir",
+})
+FALSE_WORDS = frozenset({"false", "0", "no", "off"})
+TRUE_WORDS = frozenset({"true", "1", "yes", "on"})
 SECRET_KEY_HINT = re.compile(r"(?i)(secret|token|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization)")
 SECRET_REFERENCE = re.compile(r"^\s*(?:\$\{?[A-Za-z_]|\{\{|secret://|vault:|op://|env:|gcp-sm://|aws-sm://|keychain:)")
 BUILTIN_TOOL_NAMES = frozenset({"bash", "read", "write", "edit", "glob", "grep", "webfetch", "websearch", "task"})
@@ -96,7 +107,7 @@ def _server(name: str, raw: dict[str, Any]) -> McpServer:
     scopes = _str_list(auth.get("scopes") or raw.get("scopes") or _dict(raw.get("permissions")).get("scopes"))
     groups = _str_list(gov.get("approved_groups") or raw.get("allowed_groups") or raw.get("audience")
                        or raw.get("groups"))
-    url = str(raw.get("url") or raw.get("endpoint") or raw.get("serverUrl") or "")
+    url = str(raw.get("url") or raw.get("endpoint") or raw.get("serverUrl") or "").strip()
     command = str(raw.get("command") or "")
     transport = str(raw.get("transport") or raw.get("type") or ("stdio" if command else "http" if url else "")).lower()
     return McpServer(name=str(raw.get("name") or name), raw=raw, transport=transport, url=url, command=command,
@@ -167,17 +178,65 @@ def _is_secret_literal(key: str, value: Any) -> bool:
 
 def check_transport(s: McpServer) -> list[Finding]:
     out: list[Finding] = []
-    if s.url.lower().startswith("http://") and s.host not in LOCAL_HOSTS:
-        out.append(_f("MCP-TRANSPORT-PLAINTEXT", "high", "transport", "Remote MCP endpoint over plaintext HTTP", s,
-                      "Require TLS (https) for every non-loopback endpoint.", url=snippet(s.url, 200)))
+    scheme = s.url.lower().partition("://")[0]
+    if s.url and scheme not in ("https", "wss") and s.host not in LOCAL_HOSTS:
+        out.append(_f("MCP-TRANSPORT-PLAINTEXT", "high", "transport", "Remote MCP endpoint without TLS", s,
+                      "Require https:// (or wss://) for every non-loopback endpoint.", url=snippet(s.url, 200)))
     for key in ("verify_tls", "tls_verify", "verifyTls", "rejectUnauthorized", "verify_ssl"):
-        if s.raw.get(key) is False:
+        if key in s.raw and str(s.raw[key]).strip().lower() in FALSE_WORDS:
             out.append(_f("MCP-TLS-VERIFY-OFF", "high", "transport", "TLS certificate verification disabled", s,
                           "Never disable certificate verification; fix the trust chain instead.", setting=key))
-    if s.raw.get("insecure") is True:
+    if str(s.raw.get("insecure")).strip().lower() in TRUE_WORDS:
         out.append(_f("MCP-TLS-VERIFY-OFF", "high", "transport", "Manifest sets insecure: true", s,
                       "Remove the insecure flag."))
     return out
+
+
+def _docker_run(args: list[str]) -> tuple[list[tuple[str, str]], str]:
+    """(options as (flag, value) pairs, image) of a `docker run` argument list; the image is the first positional."""
+    rest = args[args.index("run") + 1:]
+    options: list[tuple[str, str]] = []
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if not arg.startswith("-") or arg == "-":
+            return options, arg
+        if arg.startswith("--") and "=" in arg:
+            flag, _, value = arg.partition("=")
+        elif arg in DOCKER_VALUE_FLAGS:
+            flag, value = arg, rest[i + 1] if i + 1 < len(rest) else ""
+            i += 1
+        elif not arg.startswith("--") and arg[:2] in DOCKER_VALUE_FLAGS:
+            flag, value = arg[:2], arg[2:]
+        else:
+            flag, value = arg, ""
+        options.append((flag, value))
+        i += 1
+    return options, ""
+
+
+def _privileged_docker_option(flag: str, value: str) -> bool:
+    mount = dict(part.partition("=")[::2] for part in value.split(",")) if flag == "--mount" else {}
+    mount_source = mount.get("source") or mount.get("src") or ""
+    return (flag == "--privileged" or "docker.sock" in value
+            or (flag in ("--network", "--net", "--pid", "--ipc", "--uts", "--userns") and value == "host")
+            or (flag == "--cap-add" and value.upper().removeprefix("CAP_") in ("ALL", "SYS_ADMIN"))
+            or (flag in ("-v", "--volume") and value.startswith("/:"))
+            or (mount_source.startswith("/") and mount_source.strip("/") == ""))
+
+
+def _launch(command: str, args: list[str]) -> tuple[str, list[str]]:
+    """(executable name, its arguments), seen through an `env [-opts] [VAR=value...]` wrapper. The name is lowercased
+    with any directory (`/` or `\\`) and Windows launcher suffix (`.exe`, `.cmd`, `.bat`) removed."""
+    exe = re.split(r"[\\/]", command)[-1].lower()
+    exe = re.sub(r"\.(?:exe|cmd|bat)$", "", exe)
+    if exe == "env":
+        rest = list(args)
+        while rest and (rest[0].startswith("-") or "=" in rest[0]):
+            rest.pop(0)
+        if rest:
+            return _launch(rest[0], rest[1:])
+    return exe, args
 
 
 def check_launch(s: McpServer) -> list[Finding]:
@@ -185,15 +244,14 @@ def check_launch(s: McpServer) -> list[Finding]:
     if not s.command:
         return []
     out: list[Finding] = []
-    exe = Path(s.command).name.lower()
-    args = s.args
-    joined = " ".join([s.command, *args])
-    flags = INLINE_FLAGS.get(exe.removesuffix(".exe"), ())
+    exe, args = _launch(s.command, s.args)
+    joined = " ".join([s.command, *s.args])
+    flags = INLINE_FLAGS.get(exe, ())
     if exe in SHELLS or any(a.lower() in flags for a in args):
         out.append(_f("MCP-CMD-INLINE", "high", "execution", "Server is launched through a shell or inline code", s,
                       "Launch a reviewed, pinned executable with a fixed argument list.",
                       command=snippet(joined, 200)))
-    if re.search(r"(curl|wget)\s[^|]*\|\s*(ba)?sh", joined):
+    if re.search(r"(curl|wget)\s[^|]{0,300}\|\s*(ba)?sh", joined):
         out.append(_f("MCP-CMD-REMOTE-EXEC", "critical", "supply-chain", "Launch command pipes a download into a shell", s,
                       "Block. Vendor and pin the server.", command=snippet(joined, 200)))
     if exe in PACKAGE_RUNNERS:
@@ -210,14 +268,12 @@ def check_launch(s: McpServer) -> list[Finding]:
                           "Pass a dedicated working directory, never / or $HOME.", location=f"{s.name}:args[{i}]",
                           argument=snippet(arg, 80)))
     if exe == "docker" and "run" in args:
-        risky = [a for a in args if a in ("--privileged", "--network=host", "--pid=host", "--cap-add=ALL")
-                 or "docker.sock" in a or a.startswith(("-v/:", "--volume=/:"))]
-        if risky or any(a in ("-v", "--volume") and i + 1 < len(args) and args[i + 1].startswith("/:")
-                        for i, a in enumerate(args)):
+        options, image = _docker_run(args)
+        risky = [f"{flag} {value}".strip() for flag, value in options if _privileged_docker_option(flag, value)]
+        if risky:
             out.append(_f("MCP-CONTAINER-PRIV", "high", "execution", "Container launched with host-level privileges", s,
                           "Remove privileged flags and host mounts; grant only the specific mounts required.",
                           flags=snippet(" ".join(risky), 200)))
-        image = next((a for a in reversed(args) if not a.startswith("-") and ("/" in a or ":" in a or a.isalnum())), "")
         if image and "@sha256:" not in image and (":" not in image.rsplit("/", 1)[-1] or image.endswith(":latest")):
             out.append(_f("MCP-IMAGE-UNPINNED", "medium", "supply-chain", "Container image is not pinned by digest", s,
                           "Pin the image by @sha256 digest from the approved registry.", image=snippet(image, 120)))
@@ -226,7 +282,8 @@ def check_launch(s: McpServer) -> list[Finding]:
 
 def check_secrets(s: McpServer) -> list[Finding]:
     out: list[Finding] = []
-    sources = [("env", s.env), ("headers", s.headers)]
+    sources = [("env", s.env), ("headers", s.headers), ("auth", s.auth)]
+    sources += [(f"auth.{k}", v) for k, v in s.auth.items() if isinstance(v, dict)]
     for where, mapping in sources:
         for key, value in mapping.items():
             if _is_secret_literal(str(key), value):
@@ -281,7 +338,8 @@ def check_tools(s: McpServer, max_tools: int) -> list[Finding]:
                           f"Tool {name!r} claims readOnlyHint but its name implies it changes state", s,
                           "Correct the annotation or the tool; a false read-only claim bypasses client safeguards.",
                           location=loc, tool=name))
-        props = _dict(_dict(t.get("inputSchema") or t.get("input_schema")).get("properties"))
+        # Keys are stringified: YAML allows `1:` or `true:` as a property name, and a crash here would drop every finding.
+        props = {str(k): v for k, v in _dict(_dict(t.get("inputSchema") or t.get("input_schema")).get("properties")).items()}
         loose = sorted(p for p, spec in props.items() if p.lower() in DANGEROUS_PARAMS and isinstance(spec, dict)
                        and spec.get("type", "string") == "string"
                        and not any(k in spec for k in ("enum", "pattern", "maxLength", "format", "const")))
