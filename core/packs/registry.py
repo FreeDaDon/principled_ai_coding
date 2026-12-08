@@ -7,6 +7,7 @@ scrubbed (secrets redacted, control characters stripped, strings capped), whatev
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +19,7 @@ from core.packs.export import render_reports as to_markdown
 from core.packs.export import to_json
 from core.packs.gcp_sre import logs as sre_logs
 from core.packs.gcp_sre import nodetrace, tfgcp
-from core.packs.inputs import iter_files, load_structured
+from core.packs.inputs import YamlAliasError, is_env_file, iter_files, load_structured
 from core.packs.mcp_gov import injection, manifest
 from core.security import snippet
 from core.types import SEVERITY_ORDER, AnalysisReport, Finding
@@ -49,27 +50,42 @@ TEXT_SUFFIXES = frozenset({".md", ".txt", ".py", ".js", ".mjs", ".cjs", ".ts", "
 TEXT_NAMES = frozenset({"SKILL", "SKILL.MD", "DOCKERFILE"})
 
 
-def _load(path: Path) -> Any:
-    """Parsed JSON/YAML content, or None when unparseable or too large."""
+def _load(path: Path) -> tuple[Any, Exception | None]:
+    """(parsed JSON/YAML content, None), or (None, the error) when it is unreadable, unparseable, too large, too
+    deeply nested or uses YAML aliases."""
     try:
-        return load_structured(path)
-    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
-        return None
+        return load_structured(path), None
+    except (OSError, ValueError, yaml.YAMLError, RecursionError) as exc:
+        return None, exc
 
 
 def _detect_mcp_gov(path: Path) -> str | None:
-    suffix = path.suffix.lower()
-    if suffix in {".json", ".yml", ".yaml"} and manifest.looks_like_manifest(_load(path)):
-        return "mcp_manifest"
+    if is_env_file(path):
+        return "connector_scan"  # reported as SCAN-SKIPPED, never read
+    if path.suffix.lower() in {".json", ".yml", ".yaml"}:
+        data, error = _load(path)
+        # A structure the loader refuses to expand goes to the manifest tool, which then fails closed (INPUT-ERROR).
+        if manifest.looks_like_manifest(data) or isinstance(error, YamlAliasError | RecursionError):
+            return "mcp_manifest"
     # Every other connector file is scanned: an extensionless install script or a native binary is part of what gets
     # released. connector_scan reports what it cannot read instead of skipping it.
     return None if injection.is_ignored(path) else "connector_scan"
 
 
 def _detect_gcp_sre(path: Path) -> str | None:
+    if is_env_file(path):
+        return None
     suffix = path.suffix.lower()
-    if suffix == ".json" and tfgcp.looks_like_terraform_json(_load(path)):
-        return "gcp_tf"
+    if suffix == ".json":
+        data, error = _load(path)
+        if tfgcp.looks_like_terraform_json(data):
+            return "gcp_tf"
+        # A .json that cannot be loaded (oversized, not UTF-8, too deep, malformed) may be a Terraform state: it goes to
+        # gcp_tf, which fails closed with INPUT-ERROR. Only a JSON-lines log export, which json.loads alone rejects, is
+        # still read as a log.
+        is_json_lines_log = isinstance(error, json.JSONDecodeError) and sre_logs.looks_like_log(path)
+        if error is not None and not is_json_lines_log:
+            return "gcp_tf"
     if suffix in {".json", ".jsonl", ".ndjson", ".csv", ".log", ".txt"}:
         return "sre_logs" if sre_logs.looks_like_log(path) or nodetrace.looks_like_node_trace(path) else None
     return None
@@ -144,7 +160,8 @@ def run_pack(pack: str, input_path: Path, tool: str | None = None, **opts: Any) 
         return [scrub_report(r) for r in _analyze(pack, chosen, input_path, tool, opts)]
 
     reports: list[AnalysisReport] = []
-    for file in iter_files(input_path):
+    # Connector intake must see `dist/`, `node_modules/` and `.envrc`: that is where payloads hide.
+    for file in iter_files(input_path, include_hidden_and_vendored=pack == "mcp_gov"):
         try:
             detected = detect_tool(pack, file)
         except UnknownInputError:

@@ -43,6 +43,8 @@ def test_commas_inside_strings_and_braces_do_not_split_params():
     assert _split_params('quote: str = "a,b", q2: str = \'"\'') == ["quote", "q2"]
     assert _split_params('opts: dict = {"a": 1, "b": 2}, c: int') == ["opts", "c"]
     assert _split_params("a: int = max(1, 2), b: tuple[int, int] = (1, 2)") == ["a", "b"]
+    assert _split_params("a, /, b, *, c") == ["a", "b", "c"]
+    assert _split_params(r"sep: str = '\', x', n: int") == ["sep", "n"]
 
 
 SPEC = """# T

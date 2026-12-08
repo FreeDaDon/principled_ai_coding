@@ -14,7 +14,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from core.llm import Runner
+from core.llm import MockRunner, Runner
 from core.types import AgentRequest, AgentResponse
 
 from .state import project_root
@@ -69,12 +69,13 @@ class PromptCache:
 
 
 def cached_run(runner: Runner, request: AgentRequest, cache: PromptCache | None) -> AgentResponse:
-    """Run through the cache when the role is read-only; always run mutating roles."""
+    """Run through the cache when the role is read-only; always run mutating roles. A mock reply is never served to a
+    live runner: a $0 dry run followed by the same command live would otherwise replay the mock plan or verdict."""
     if cache is None or request.role not in CACHEABLE_ROLES or not PromptCache.enabled():
         return runner.run(request)
     key = cache_key(request)
     hit = cache.get(key)
-    if hit is not None:
+    if hit is not None and (isinstance(runner, MockRunner) or not hit.model.startswith("mock-")):
         return hit
     response = runner.run(request)
     if response.success:

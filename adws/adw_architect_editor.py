@@ -129,7 +129,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--editor-model", default="sonnet")
     ap.add_argument("--plan-only", action="store_true")
     ap.add_argument("--validate-cmd")
-    ap.add_argument("--mock-solution", help="reference solution dir (PAC_RUNNER=mock only)")
+    ap.add_argument("--mock-solution", default="solution",
+                    help="reference solution dir: the mock applies it, a live run refuses to start while it exists "
+                         "(default: %(default)s; pass '' if your project has an unrelated solution/ dir)")
     ap.add_argument("--sandbox", choices=["none", "bwrap"], default="none",
                     help="bwrap: run the validation command with no network and no access to your home directory")
     a = ap.parse_args(argv)

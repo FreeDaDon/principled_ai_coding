@@ -147,6 +147,7 @@ class Director:
 
     # ------------------------------------------------------------------ stage 4: evaluator
     def evaluate(self, base_prompt: str, execution: ExecutionResult) -> tuple[EvaluationResult, Usage]:
+        self.evaluator.model = downgrade(self.config.evaluator_model, self.budget)
         return self.evaluator.evaluate(base_prompt, execution, self.budget.remaining)
 
     # ------------------------------------------------------------------ stage 5: the loop

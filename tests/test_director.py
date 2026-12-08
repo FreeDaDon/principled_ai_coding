@@ -133,3 +133,14 @@ def test_inline_prompt_and_cli_json(example_copy, capsys):
     inline = Director(DirectorConfig(prompt="UPDATE a.py: ADD def f() -> int", execution_command="true",
                                      context_editable=["a.py"]), root, runner=MockRunner())
     assert inline.base_prompt() == "UPDATE a.py: ADD def f() -> int"
+
+
+def test_the_judge_is_downgraded_under_budget_pressure_like_the_coder(example_copy):
+    from core.types import ExecutionResult, Usage
+
+    root = example_copy("software")
+    runner = MockRunner()
+    director = director_for(root, runner, evaluator="hybrid", evaluator_model="opus", budget_usd=1.0)
+    director.budget.add(Usage(cost_usd=0.85))
+    director.evaluate("spec", ExecutionResult(command="pytest", exit_code=0, output="1 passed"))
+    assert [c.model for c in runner.calls if c.role == "evaluator"] == ["sonnet"]

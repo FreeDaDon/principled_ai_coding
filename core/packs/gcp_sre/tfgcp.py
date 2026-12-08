@@ -6,6 +6,7 @@ never copied into findings. Rule ids: GCP-IAM-*, GCP-SA-*, GCP-NET-*, GCP-DATA-*
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from collections import defaultdict
@@ -36,7 +37,19 @@ SENSITIVE_PORTS = {22: "ssh", 3389: "rdp", 3306: "mysql", 5432: "postgres", 1433
                    27017: "mongodb", 9200: "elasticsearch", 9092: "kafka", 2181: "zookeeper", 5601: "kibana"}
 DEFAULT_SA = re.compile(r"-compute@developer\.gserviceaccount\.com$|@appspot\.gserviceaccount\.com$")
 HIGH_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
-PUBLIC_CIDRS = frozenset({"0.0.0.0/0", "::/0"})
+
+
+def internet_ranges(cidrs: Any) -> list[str]:
+    """The ranges that cover a large part of the internet: prefix length 0 or 1, so `0.0.0.0/1` + `128.0.0.0/1`
+    count like `0.0.0.0/0`. Unparseable entries are ignored."""
+    out = []
+    for cidr in {str(c) for c in cidrs or []}:
+        try:
+            if ipaddress.ip_network(cidr.strip(), strict=False).prefixlen <= 1:
+                out.append(cidr)
+        except ValueError:
+            continue
+    return sorted(out)
 
 
 def looks_like_terraform_json(data: Any) -> bool:
@@ -202,23 +215,22 @@ def check_network(res: dict[str, Any]) -> list[Finding]:
     v = res.get("values") or {}
     if v.get("disabled") or str(v.get("direction", "INGRESS")).upper() != "INGRESS":
         return []
-    sources = {str(s) for s in v.get("source_ranges") or []}
-    public = sources & PUBLIC_CIDRS
+    public = internet_ranges(v.get("source_ranges"))
     if not public:
         return []
     open_all, sensitive = _port_ranges(v.get("allow") or [])
     if open_all:
         return [_f(res, "GCP-NET-FW-OPEN", "critical", "Firewall allows all ports from the internet", "network",
-                   "Restrict source_ranges and ports; use IAP TCP forwarding for admin access.", source_ranges=sorted(public))]
+                   "Restrict source_ranges and ports; use IAP TCP forwarding for admin access.", source_ranges=public)]
     if sensitive:
         names = {p: SENSITIVE_PORTS[p] for p in sorted(sensitive)}
         admin = bool(sensitive & {22, 3389})
         return [_f(res, "GCP-NET-FW-OPEN", "critical" if not admin else "high",
                    f"Firewall exposes {', '.join(names.values())} to the internet", "network",
                    "Restrict source_ranges; use IAP or a bastion for administrative ports.",
-                   source_ranges=sorted(public), ports={str(k): v for k, v in names.items()})]
+                   source_ranges=public, ports={str(k): v for k, v in names.items()})]
     return [_f(res, "GCP-NET-FW-PUBLIC", "low", "Firewall allows the internet on non-sensitive ports", "network",
-               "Confirm the workload is meant to be public.", source_ranges=sorted(public))]
+               "Confirm the workload is meant to be public.", source_ranges=public)]
 
 
 def check_data(res: dict[str, Any]) -> list[Finding]:
@@ -234,11 +246,11 @@ def check_data(res: dict[str, Any]) -> list[Finding]:
     if rtype == "google_sql_database_instance":
         settings = _first(v.get("settings"))
         ipc = _first(settings.get("ip_configuration"))
-        nets = {str(n.get("value", "")) for n in ipc.get("authorized_networks") or [] if isinstance(n, dict)}
-        if nets & PUBLIC_CIDRS:
+        nets = internet_ranges(n.get("value", "") for n in ipc.get("authorized_networks") or [] if isinstance(n, dict))
+        if nets:
             out.append(_f(res, "GCP-DATA-SQL-PUBLIC", "critical", "Cloud SQL accepts connections from the internet", "data",
                           "Use private IP and the Cloud SQL Auth Proxy; remove 0.0.0.0/0 from authorized networks.",
-                          authorized_networks=sorted(nets & PUBLIC_CIDRS)))
+                          authorized_networks=nets))
         elif ipc.get("ipv4_enabled") is True:
             out.append(_f(res, "GCP-DATA-SQL-PUBLIC-IP", "medium", "Cloud SQL has a public IPv4 address", "data",
                           "Prefer private IP only."))
@@ -261,11 +273,13 @@ def check_gke(res: dict[str, Any]) -> list[Finding]:
     if not _first(v.get("private_cluster_config")).get("enable_private_nodes"):
         out.append(_f(res, "GCP-GKE-PUBLIC-NODES", "medium", "GKE nodes are not private", "gke",
                       "Enable private nodes and restrict the control-plane endpoint."))
-    cidrs = {str(c.get("cidr_block", "")) for c in _first(v.get("master_authorized_networks_config")).get("cidr_blocks") or []
-             if isinstance(c, dict)}
-    if cidrs & PUBLIC_CIDRS:
+    authorized = v.get("master_authorized_networks_config")
+    cidrs = internet_ranges(c.get("cidr_block", "") for c in _first(authorized).get("cidr_blocks") or [] if isinstance(c, dict))
+    private_endpoint = _first(v.get("private_cluster_config")).get("enable_private_endpoint") is True
+    if cidrs or not (authorized or private_endpoint):  # no authorized networks and a public endpoint: open to all
         out.append(_f(res, "GCP-GKE-MASTER-OPEN", "high", "GKE control plane is reachable from the internet", "gke",
-                      "Restrict master_authorized_networks to corporate ranges.", cidr_blocks=sorted(cidrs & PUBLIC_CIDRS)))
+                      "Restrict master_authorized_networks to corporate ranges.", cidr_blocks=cidrs,
+                      authorized_networks_configured=bool(authorized)))
     if not _first(v.get("workload_identity_config")).get("workload_pool"):
         out.append(_f(res, "GCP-GKE-NO-WI", "low", "Workload Identity is not enabled", "gke",
                       "Enable Workload Identity instead of node service-account credentials."))

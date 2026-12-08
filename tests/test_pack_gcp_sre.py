@@ -1,6 +1,7 @@
 """gcp_sre pack: every rule id has a positive and a negative case, plus the fixture flow."""
 
 import json
+import time
 
 import pytest
 
@@ -358,3 +359,53 @@ def test_same_input_same_output(packs):
     path = packs / "gcp_sre" / "splunk_export.json"
     assert logs.analyze_file(path).model_dump_json() == logs.analyze_file(path).model_dump_json()
     assert nodetrace.analyze_file(path).model_dump_json() == nodetrace.analyze_file(path).model_dump_json()
+
+
+# ----------------------------------------------------------------------------- evasion and ReDoS regressions
+def test_gke_without_authorized_networks_or_private_endpoint_is_open():
+    open_cluster = gke(master_authorized_networks_config=[])
+    assert "GCP-GKE-MASTER-OPEN" in {f.rule_id for f in check_all(open_cluster)}
+    private = gke(master_authorized_networks_config=[],
+                  private_cluster_config=[{"enable_private_nodes": True, "enable_private_endpoint": True}])
+    assert "GCP-GKE-MASTER-OPEN" not in {f.rule_id for f in check_all(private)}
+    assert "GCP-GKE-MASTER-OPEN" not in {f.rule_id for f in check_all(gke())}
+
+
+def test_split_internet_ranges_count_as_open():
+    split = res("google_compute_firewall", source_ranges=["0.0.0.0/1", "128.0.0.0/1"], allow=[{"protocol": "all"}])
+    hit = [f for f in check_all(split) if f.rule_id == "GCP-NET-FW-OPEN"]
+    assert hit and hit[0].evidence["source_ranges"] == ["0.0.0.0/1", "128.0.0.0/1"]
+    corporate = res("google_compute_firewall", source_ranges=["10.0.0.0/8", "not-a-cidr"], allow=[{"protocol": "all"}])
+    assert check_all(corporate) == []
+    assert "GCP-DATA-SQL-PUBLIC" in {f.rule_id for f in check_all(sql(net="128.0.0.0/1"))}
+
+
+def test_group_cap_keeps_the_most_severe_signatures(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodetrace, "MAX_GROUPS", 3)
+    text = "".join(traced(f"Error: unique failure kind {i}", f"/srv/app/src/m{i}.js:1:1") for i in range(5))
+    report = trace_report(tmp_path, text + traced("Error: EMFILE: too many open files", "/srv/app/src/io.js:9:9"))
+    assert "NODE-EMFILE" in {f.rule_id for f in report.findings} and len(report.findings) == 3
+    assert report.metrics["groups_truncated"] == 3 and report.metrics["unique_signatures"] == 6
+
+
+def test_group_cap_is_not_reported_below_the_limit(tmp_path):
+    report = trace_report(tmp_path, traced("Error: oops"))
+    assert report.metrics["groups_truncated"] == 0 and report.metrics["events_capped"] is False
+
+
+@pytest.mark.parametrize("text", ["Connection to node 1 " * 5_000, "Forwarder " * 10_000, "Fetch position " * 7_000,
+                                  "connection pool " * 6_000, "does not have " * 7_000])
+def test_log_signatures_are_linear(text):
+    start = time.perf_counter()
+    for sig in logs.SIGNATURES:
+        sig.pattern.search(text)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_node_trace_parsing_is_linear(tmp_path):
+    hostile = tmp_path / "a.log"
+    hostile.write_text("2025-01-01T00:00:00Z ERROR Error: boom\n  at x" + " (" * 50_000 + "\n" + " \n" * 100_000)
+    start = time.perf_counter()
+    nodetrace.looks_like_node_trace(hostile)
+    nodetrace.analyze_file(hostile)
+    assert time.perf_counter() - start < 2.0

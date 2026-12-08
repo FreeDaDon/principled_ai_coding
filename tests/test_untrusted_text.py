@@ -95,3 +95,43 @@ def test_injection_signals_is_what_fence_untrusted_flags():
     assert injection_signals(text) == ["ignore all previous instructions", "you are now"]
     assert str(injection_signals(text)) in fence_untrusted(text)
     assert injection_signals("Fix crash in parser") == []
+
+
+@pytest.mark.parametrize("line,secret", [
+    ("password=hunter2", "hunter2"),
+    ("Authorization: Token 9f8e7d6c5b4a39281706", "9f8e7d6c5b4a39281706"),
+    ('db_pass: "S3cr3t-P@ss!word"', "S3cr3t-P@ss!word"),
+    ("pwd = 'Tr0ub4dor&3!x'", "Tr0ub4dor&3!x"),
+])
+def test_short_and_quoted_secret_assignments_are_redacted(line, secret):
+    assert secret not in snippet(line) and "REDACTED" in snippet(line)
+
+
+@pytest.mark.parametrize("line", ["password: ${DB_PASSWORD}", "token: changeme-please", "the token expired yesterday",
+                                  "pass: short"])
+def test_placeholders_and_prose_are_not_redacted(line):
+    assert snippet(line) == line
+
+
+@pytest.mark.parametrize("text", ["token" * 20_000, "token." * 17_000, "a" * 100_000, "x_pass_" * 14_000,
+                                  "authorization: token " * 5_000])
+def test_redaction_is_linear(text):
+    import time
+
+    start = time.perf_counter()
+    redact_secrets(text)
+    snippet(text)
+    assert time.perf_counter() - start < 2.0
+
+
+def test_snippet_caps_before_redacting():
+    out = snippet("token" * 200_000, 100)
+    assert len(out) == 100 and out.endswith(TRUNCATION_MARKER)
+
+
+def test_a_secret_after_a_long_whitespace_run_is_redacted_not_cut():
+    from core.security import snippet
+
+    token = "ghp_" + "A" * 36  # fake: the GitHub token shape only
+    shown = snippet("x" + " " * 780 + token, 200)
+    assert "ghp_" not in shown and "[REDACTED:GITHUB-TOKEN]" in shown

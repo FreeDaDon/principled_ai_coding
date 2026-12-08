@@ -24,6 +24,11 @@ from .security import resolve_inside
 from .types import AgentRequest, AgentResponse
 
 IGNORED_DIRS = {".git", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".venv", ".pac", "node_modules"}
+# Git runs whatever these name (hooks, core.fsmonitor, filter drivers), later and outside any sandbox, so they are
+# tracked even though the rest of .git is not. A `.git` file (a worktree's gitdir pointer) is tracked too.
+GIT_CONTROL = (".git/config", ".git/config.worktree", ".git/hooks")
+# Repo config can name commands; read-only git calls in an agent's working tree never run them.
+GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
 MAX_FILE_BYTES = 5_000_000  # larger files are fingerprinted and backed up to disk instead of held in memory
 
 Stat = tuple[int, int, int, int]  # size, mtime_ns, ctime_ns, inode: unchanged means the content is unchanged
@@ -75,6 +80,15 @@ def _walk(root: Path) -> list[Path]:
     """Regular files and symlinks under root; symlinked directories are listed, never entered. Ignored
     directories are pruned before descent, so a large .venv or node_modules costs nothing."""
     found: list[Path] = []
+    git = root / ".git"
+    if git.is_symlink() or git.is_file():
+        found.append(git)
+    for rel in GIT_CONTROL:
+        p = root / rel
+        if p.is_symlink() or p.is_file():
+            found.append(p)
+        elif p.is_dir():
+            found += _walk(p)
     for dirpath, dirnames, filenames in os.walk(root):
         base = Path(dirpath)
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
@@ -100,7 +114,8 @@ def _sha256(path: Path) -> str:
 
 
 def _git(root: Path, args: list[str]) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=False)
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG", "LC_ALL")}
+    return subprocess.run(["git", *GIT_SAFE, "-C", str(root), *args], capture_output=True, check=False, env=env)
 
 
 def _git_blob_id(data: bytes) -> str:
