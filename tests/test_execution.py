@@ -89,3 +89,16 @@ def test_a_shell_override_of_the_example_source_never_reaches_agent_code(tmp_pat
     monkeypatch.setenv("PAC_EXAMPLE_SRC", "/somewhere/solution/src")
     result = run_command("{python} -c \"import os; print(os.environ.get('PAC_EXAMPLE_SRC', 'unset'))\"", tmp_path)
     assert result.output.strip() == "unset"
+
+
+def test_symlink_chain_follows_directory_and_relative_links(tmp_path):
+    from core.execution import _symlink_chain
+
+    real = tmp_path / "cpython-3.12.11" / "bin"
+    real.mkdir(parents=True)
+    (real / "python3.12").write_text("")
+    (tmp_path / "cpython-3.12").symlink_to("cpython-3.12.11")              # uv's version link, relative
+    (tmp_path / "venv-python").symlink_to(tmp_path / "cpython-3.12" / "bin" / "python3.12")
+    chain = _symlink_chain(str(tmp_path / "venv-python"))
+    assert chain == [(tmp_path / "venv-python", str(tmp_path / "cpython-3.12" / "bin" / "python3.12")),
+                     (tmp_path / "cpython-3.12", "cpython-3.12.11")]
