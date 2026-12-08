@@ -243,8 +243,13 @@ def test_doctor_flags_a_cli_too_old_for_the_agent_flags(monkeypatch):
 def test_live_clis_refuse_a_reference_solution_without_being_told_about_it(example_copy, capsys, monkeypatch, cli):
     import adws.adw_architect_editor as architect_editor
     import adws.adw_spec_runner as spec_runner
+    from core.llm import ClaudeRunner
+
+    def no_live_call(self, request):
+        raise AssertionError("a live agent call was made next to the reference solution")
 
     monkeypatch.setenv("PAC_RUNNER", "claude")
+    monkeypatch.setattr(ClaudeRunner, "run", no_live_call)  # a regressed guard must fail here, never spend money
     root = example_copy("software")
     main = {"spec_runner": spec_runner.main, "architect_editor": architect_editor.main}[cli]
     args = [str(root / "spec.md")] if cli == "spec_runner" else ["--spec", str(root / "spec.md")]
